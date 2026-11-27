@@ -1,0 +1,429 @@
+>>>markdown
+# Chicago Food Inspections: A Semantic Model
+
+## About the Data
+
+This dataset contains 318,244 food inspection records from the City of Chicago Open Data Portal, covering January 4, 2010, through November 10, 2026.
+
+Each row represents one food inspection, including its date, result, facility type, risk level, and location.
+
+**Data source:** [City of Chicago Open Data](https://data.cityofchicago.org/Health-Human-Services/Food-Inspections/4ijn-s7e5)
+
+**Data format:** ZSTD-compressed Parquet (49.0 MB), hosted on Hugging Face.
+
+In this notebook, I will refactor queries from my previous assignment into a reusable semantic model with measures, dimensions, and views. I will then use the model to explore the data further.
+>>>malloy
+source: inspections_raw is duckdb.table(
+  'https://huggingface.co/datasets/yangsuyu/chicago-food-inspections/resolve/main/Food_Inspections_zstd.parquet'
+)
+
+run: inspections_raw -> {
+  aggregate:
+    total_inspections is count()
+    earliest_date is min(inspection_date)
+    latest_date is max(inspection_date)
+}
+>>>markdown
+## Before Refactoring
+
+The following five queries are based on my previous assignment. Each query defines its calculations directly using the raw data. These queries will serve as a baseline for checking whether the results remain the same after refactoring.
+
+### Query 1 — Failure Rates by Facility Type
+
+Do restaurants have a higher food inspection failure rate than grocery stores in Chicago?
+>>>malloy
+run: inspections_raw -> {
+  where: facility_type = 'Restaurant' | 'Grocery Store'
+  group_by: facility_type
+  aggregate:
+    total_inspections is count()
+    failed_inspections is count() {
+      where: results = 'Fail'
+    }
+    # percent
+    failure_rate is count() {
+      where: results = 'Fail'
+    } / count()
+  order_by: failure_rate desc
+}
+>>>markdown
+### Query 2 — Failure Rates by Year
+
+How did the food inspection failure rate change from 2023 to 2024?
+>>>malloy
+run: inspections_raw -> {
+  where: inspection_date >= @2023-01-01
+    and inspection_date < @2025-01-01
+  group_by:
+    inspection_year is date_part!number('year', inspection_date)
+  aggregate:
+    total_inspections is count()
+    failed_inspections is count() {
+      where: results = 'Fail'
+    }
+    # percent
+    failure_rate is count() {
+      where: results = 'Fail'
+    } / count()
+  order_by: inspection_year
+}
+>>>markdown
+### Query 3 — Failure Rates by Risk Level
+
+How do food inspection failure rates differ across risk levels?
+>>>malloy
+run: inspections_raw -> {
+  group_by: risk
+  aggregate:
+    total_inspections is count()
+    failed_inspections is count() {
+      where: results = 'Fail'
+    }
+    # percent
+    failure_rate is count() {
+      where: results = 'Fail'
+    } / count()
+  order_by: failure_rate desc
+}
+>>>markdown
+### Query 4 — Violations by Inspection Result
+
+What percentage of inspections have recorded violations for each inspection result?
+>>>malloy
+run: inspections_raw -> {
+  group_by: results
+  aggregate:
+    total_inspections is count()
+    inspections_with_violations is count() {
+      where: violations != null and violations != ''
+    }
+    # percent
+    violation_rate is count() {
+      where: violations != null and violations != ''
+    } / count()
+  order_by: total_inspections desc
+}
+>>>markdown
+### Query 5 — Failed Inspections by ZIP Code
+
+Which ten ZIP codes have the highest number of failed food inspections?
+>>>malloy
+run: inspections_raw -> {
+  group_by: zip
+  aggregate:
+    total_inspections is count()
+    failed_inspections is count() {
+      where: results = 'Fail'
+    }
+    # percent
+    failure_rate is count() {
+      where: results = 'Fail'
+    } / count()
+  order_by: failed_inspections desc
+  limit: 10
+}
+>>>markdown
+### Repeated Expressions
+
+Several expressions are repeated across the five queries. Instead of writing the same calculations every time, I can define reusable measures and dimensions in a semantic model.
+
+| Expression | Kind | Proposed Name |
+|---|---|---|
+| `count()` | Measure | `total_inspections` |
+| `count() { where: results = 'Fail' }` | Filtered measure | `failed_inspections` |
+| `count() { where: results = 'Fail' } / count()` | Derived measure | `failure_rate` |
+| `count() { where: violations != null and violations != '' }` | Filtered measure | `inspections_with_violations` |
+| `count() { where: violations != null and violations != '' } / count()` | Derived measure | `violation_rate` |
+| `results = 'Fail'` | Boolean dimension | `is_failed` |
+| `violations != null and violations != ''` | Boolean dimension | `is_violation_recorded` |
+
+By defining these expressions once in the source, I can make future queries shorter, more consistent, and easier to maintain.
+>>>markdown
+## Step 1: Measures
+
+The first step in refactoring is to define reusable measures in the source. Instead of repeating the same calculations in every query, I define them once and reference them by name.
+
+The following measures capture inspection counts, failed inspections, recorded violations, and their corresponding rates.
+>>>malloy
+source: inspections_v1 is inspections_raw extend {
+  measure:
+    total_inspections is count()
+
+    failed_inspections is count() {
+      where: results = 'Fail'
+    }
+
+    # percent
+    failure_rate is failed_inspections / total_inspections
+
+    inspections_with_violations is count() {
+      where: violations != null and violations != ''
+    }
+
+    # percent
+    violation_rate is inspections_with_violations / total_inspections
+}
+>>>markdown
+### Verification — Failure Rates by Facility Type
+
+I will rerun Query 1 using the newly defined measures to verify that refactoring does not change the results.
+>>>malloy
+run: inspections_v1 -> {
+  where: facility_type = 'Restaurant' | 'Grocery Store'
+  group_by: facility_type
+  aggregate:
+    total_inspections
+    failed_inspections
+    failure_rate
+  order_by: failure_rate desc
+}
+>>>markdown
+The results match the original query exactly. Both the inspection counts and failure rates remain unchanged after refactoring, but the query is now shorter and easier to maintain.
+>>>markdown
+## Step 2: Dimensions
+
+The next step is to move row-level calculations into reusable dimensions. These dimensions simplify filtering, grouping, and categorizing inspection records.
+
+I also update the filtered measures to use the new Boolean dimensions rather than repeating the original expressions.
+>>>malloy
+source: inspections_v2 is inspections_raw extend {
+  primary_key: inspection_id
+
+  rename:
+    zip_code is zip
+
+  dimension:
+    // Indicates whether an inspection resulted in failure.
+    is_failed is results = 'Fail'
+
+    // Indicates whether an inspection has recorded violations.
+    is_violation_recorded is violations != null and violations != ''
+
+    // Calendar year of the inspection.
+    # number="0"
+    inspection_year is date_part!number('year', inspection_date)
+
+    // Simplified risk classification for each facility.
+    risk_category is
+      pick 'High' when risk = 'Risk 1 (High)'
+      pick 'Medium' when risk = 'Risk 2 (Medium)'
+      pick 'Low' when risk = 'Risk 3 (Low)'
+      else 'Other'
+
+    measure:
+    # Total number of food inspection records.
+    total_inspections is count()
+
+    # Number of inspections with a result of Fail.
+    failed_inspections is total_inspections {
+      where: is_failed
+    }
+
+    # Share of all inspections that resulted in failure.
+    # percent
+    failure_rate is failed_inspections / total_inspections
+
+    # Number of inspections with recorded violations.
+    inspections_with_violations is total_inspections {
+      where: is_violation_recorded
+    }
+
+    # Share of all inspections with recorded violations.
+    # percent
+    violation_rate is inspections_with_violations / total_inspections
+}
+>>>markdown
+### Verification — Failure Rates by Year
+
+I will rerun Query 2 using the new inspection_year dimension and the refactored measures to check that the results remain unchanged.
+>>>malloy
+run: inspections_v2 -> {
+  where: inspection_date >= @2023-01-01
+    and inspection_date < @2025-01-01
+  group_by: inspection_year
+  aggregate:
+    total_inspections
+    failed_inspections
+    failure_rate
+  order_by: inspection_year
+}
+>>>markdown
+The results match the original query exactly. The inspection counts and failure rates for 2023 and 2024 remain unchanged after refactoring the dimensions and measures.
+>>>markdown
+## Step 3: Views
+
+Now that the measures and dimensions are defined, I can create reusable views for common analyses. Each view uses the existing measures and dimensions instead of repeating the original calculations.
+
+These views will also serve as building blocks for nested queries and dashboards.
+>>>malloy
+source: inspections_v3 is inspections_v2 extend {
+  view:
+    // Compares failure rates between restaurants and grocery stores.
+    # bar_chart
+    by_facility_type is {
+      where: facility_type = 'Restaurant' | 'Grocery Store'
+      group_by: facility_type
+      aggregate: failure_rate
+      order_by: failure_rate desc
+    }
+
+    // Shows annual trends in food inspection failure rates.
+    # line_chart
+    by_year is {
+      group_by: inspection_year
+      aggregate: failure_rate
+      order_by: inspection_year
+      limit: 30
+    }
+
+    // Compares inspection failure rates across risk categories.
+    # bar_chart
+    by_risk is {
+      group_by: risk_category
+      aggregate: failure_rate
+      order_by: failure_rate desc
+    }
+
+    // Shows the percentage of inspections with recorded violations by inspection result.
+    # bar_chart
+    by_result is {
+      group_by: results
+      aggregate: violation_rate
+      order_by: violation_rate desc
+    }
+
+    // Identifies the ten ZIP codes with the highest number of failed inspections.
+    # bar_chart
+    by_zip is {
+      group_by: zip_code
+      aggregate: failed_inspections
+      order_by: failed_inspections desc
+      limit: 10
+    }
+}
+>>>malloy
+run: inspections_v3 -> by_facility_type
+>>>malloy
+run: inspections_v3 -> by_year
+>>>malloy
+run: inspections_v3 -> by_risk
+>>>malloy
+run: inspections_v3 -> by_result
+>>>malloy
+run: inspections_v3 -> by_zip
+>>>markdown
+## Step 4: Nesting
+
+Now that the measures, dimensions, and views are defined, I can combine reusable views into profiles and dashboards without repeating the underlying calculations.
+
+### Example 1 — Facility Type Profiles
+
+How do inspection trends and risk-level failure rates differ between restaurants and grocery stores?
+>>>malloy
+run: inspections_v3 -> {
+  where: facility_type = 'Restaurant' | 'Grocery Store'
+  group_by: facility_type
+  aggregate:
+    total_inspections
+    failed_inspections
+    failure_rate
+  nest:
+    by_year
+    by_risk
+  order_by: total_inspections desc
+}
+>>>markdown
+### Example 2 — Recent Failure Trends by Risk Category
+
+How have failure rates changed across risk categories from 2021 to 2025?
+>>>malloy
+run: inspections_v3 -> {
+  where: inspection_year >= 2021
+    and inspection_year <= 2025
+  group_by: risk_category
+  aggregate:
+    total_inspections
+    failed_inspections
+    failure_rate
+  nest: recent_trends is by_year + {
+    where: inspection_year >= 2021
+      and inspection_year <= 2025
+  }
+  order_by: failure_rate desc
+}
+>>>markdown
+High-risk facilities had an overall failure rate of 19.56%, compared with 18.48% for low-risk facilities from 2021 to 2025. Both categories experienced a decline in failure rates from 2023 to 2024.
+>>>markdown
+### Example 3 — Chicago Food Inspection Dashboard
+
+This dashboard combines key inspection metrics with visualizations of annual failure trends, facility types, risk categories, inspection results, and ZIP codes.
+>>>malloy
+# dashboard
+run: inspections_v3 -> {
+  aggregate:
+    total_inspections
+    failed_inspections
+    failure_rate
+    inspections_with_violations
+    violation_rate
+  nest:
+    by_year
+    by_facility_type
+    by_risk
+    by_result
+    by_zip
+}
+>>>markdown
+The dashboard shows that 19.25% of all inspections resulted in failure, while 71.76% had recorded violations. The annual trend also shows a decline in failure rates from 2023 to 2024.
+>>>markdown
+### Example 4 — Reusable Nested View
+
+Instead of writing the same nested query repeatedly, I can define it as a named view in the semantic model. This allows me to reuse the entire facility type profile with a single line of code.
+>>>malloy
+source: inspections_v4 is inspections_v3 extend {
+  view: facility_profile is {
+    where: facility_type = 'Restaurant' | 'Grocery Store'
+    group_by: facility_type
+    aggregate:
+      total_inspections
+      failed_inspections
+      failure_rate
+    nest:
+      by_year
+      by_risk
+    order_by: total_inspections desc
+  }
+}
+>>>malloy
+run: inspections_v4 -> facility_profile
+>>>markdown
+## Step 5: Document and Tidy Up the Model
+
+The final step is to document and organize the semantic model. Clear descriptions help users understand how each dimension, measure, and view is defined.
+
+This makes the model easier to understand, maintain, and reuse for future analysis.
+>>>markdown
+### Import and Test the Semantic Model
+
+The final semantic model is now stored in a separate Malloy file. I can import it into a notebook and reuse its dimensions, measures, and views without redefining them.
+>>>malloy
+import 'food_inspections.malloy'
+
+run: inspections -> {
+  aggregate:
+    total_inspections
+    failed_inspections
+    failure_rate
+    inspections_with_violations
+    violation_rate
+}
+>>>markdown
+### Test Reusable Views
+
+I will also test the imported views to confirm that the final semantic model supports reusable queries and nested visualizations.
+>>>malloy
+run: inspections -> by_facility_type
+>>>malloy
+run: inspections -> facility_profile
+>>>markdown
+The imported model produces the same results as the previous version. Both measures and views can now be reused without redefining the underlying calculations or query logic.
